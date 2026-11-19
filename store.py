@@ -88,6 +88,38 @@ class Store:
                 "DELETE FROM managed_tasks WHERE binding_id=?", (binding_id,)
             )
 
+    def rekey(self, old_id, new_id):
+        """Move reminder history and scheduled-task records to a user-owned binding."""
+        with self.db:
+            rows = self.db.execute(
+                "SELECT id,state,attempts,updated,error,detail FROM deliveries WHERE binding_id=?",
+                (old_id,),
+            ).fetchall()
+            for key, state, attempts, updated, error, detail in rows:
+                self.db.execute(
+                    "INSERT INTO deliveries (id,binding_id,state,attempts,updated,error,detail) "
+                    "VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                    "binding_id=excluded.binding_id, "
+                    "state=CASE WHEN deliveries.state='sent' THEN 'sent' ELSE excluded.state END, "
+                    "attempts=MAX(deliveries.attempts,excluded.attempts), "
+                    "updated=MAX(deliveries.updated,excluded.updated), "
+                    "error=CASE WHEN deliveries.state='sent' THEN deliveries.error ELSE excluded.error END, "
+                    "detail=excluded.detail",
+                    (key, new_id, state, attempts, updated, error, detail),
+                )
+            self.db.execute("DELETE FROM deliveries WHERE binding_id=?", (old_id,))
+            tasks = self.db.execute(
+                "SELECT key,body FROM managed_tasks WHERE binding_id=?", (old_id,)
+            ).fetchall()
+            for key, body in tasks:
+                record = json.loads(body)
+                record["binding_id"] = new_id
+                self.db.execute(
+                    "UPDATE managed_tasks SET binding_id=?,body=? WHERE key=?",
+                    (new_id, json.dumps(record, ensure_ascii=False), key),
+                )
+            self.db.execute("DELETE FROM bindings WHERE id=?", (old_id,))
+
     def claim(self, key, binding_id, now, detail=None):
         """Retry transient failures, at most three attempts and no duplicate live claim."""
         with self.db:

@@ -15,6 +15,7 @@ from astrbot_plugin_classnote.course_card import (
     card_settings,
     course_label,
     render_course_card,
+    render_timetable_card,
 )
 from astrbot_plugin_classnote.ics import parse_calendar
 from astrbot_plugin_classnote.tests.test_reminder import binding
@@ -130,6 +131,27 @@ class CourseCardTests(unittest.TestCase):
         ):
             with self.subTest(config=config), self.assertRaises(TimetableError):
                 card_settings(config)
+
+    def test_timetable_card_renders_day_and_week_rows(self):
+        data = render_timetable_card(
+            {},
+            [
+                {
+                    "date": "11-02 周一",
+                    "name": "大学化学",
+                    "detail": "08:00–09:40 · A201",
+                },
+                {
+                    "date": "11-03 周二",
+                    "name": "物理实验",
+                    "detail": "14:00–15:40 · 实验楼",
+                },
+            ],
+            "本周",
+        )
+        with Image.open(BytesIO(data)) as image:
+            self.assertEqual(image.size, (1200, 334))
+            image.verify()
 
 
 if __name__ == "__main__":

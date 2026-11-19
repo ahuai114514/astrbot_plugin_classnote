@@ -199,7 +199,7 @@ class FileAndMigrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_attachment_reads_bounded_sdk_path(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "wakeup.ics"
-            path.write_text(calendar(event()))
+            path.write_bytes(calendar(event()).encode("utf-8"))
             component = types.SimpleNamespace(
                 get_file=__import__("unittest.mock", fromlist=["AsyncMock"]).AsyncMock(
                     return_value=str(path)
@@ -238,7 +238,7 @@ class FileAndMigrationTests(unittest.IsolatedAsyncioTestCase):
         plugin.http = object()
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "WakeUp.ics"
-            path.write_text(calendar(event(extra=ALARM)))
+            path.write_bytes(calendar(event(extra=ALARM)).encode("utf-8"))
             attachment = main.File("WakeUp.ics", str(path))
             stopped = []
             event_obj = types.SimpleNamespace(

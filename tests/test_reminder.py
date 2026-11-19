@@ -247,6 +247,18 @@ class StoreTests(unittest.TestCase):
         self.assertFalse(s.claim("k", "b", 1250))
         s.close()
 
+    def test_rekey_moves_delivery_and_managed_task_to_new_owner(self):
+        store = Store(":memory:")
+        store.save({**binding(), "id": "old"})
+        store.claim("delivery", "old", 1000, {"name": "course"})
+        store.save_task("task", {"binding_id": "old", "enabled": True})
+        store.rekey("old", "new")
+        self.assertIsNone(store.get("old"))
+        self.assertEqual(store.delivery("delivery")["state"], "sending")
+        self.assertEqual(store.records("new")[0]["detail"]["name"], "course")
+        self.assertEqual(store.tasks()["task"]["binding_id"], "new")
+        store.close()
+
 
 class PersonalityTests(unittest.IsolatedAsyncioTestCase):
     def make_context(self):
@@ -459,6 +471,142 @@ class PluginContractTests(unittest.IsolatedAsyncioTestCase):
         for expected in ("大学化学", "08:00", "09:40", "逸夫楼A201", "【测试提醒】"):
             self.assertIn(expected, text)
 
+    async def test_user_binding_is_shared_across_sessions(self):
+        first = types.SimpleNamespace(
+            unified_msg_origin="qq1:FriendMessage:12345", get_sender_id=lambda: "12345"
+        )
+        second = types.SimpleNamespace(
+            unified_msg_origin="qq1:GroupMessage:67890", get_sender_id=lambda: "12345"
+        )
+        self.assertEqual(
+            self.plugin._binding_id(first), self.plugin._binding_id(second)
+        )
+
+    async def test_reminders_fan_out_to_configured_sessions(self):
+        self.plugin.config["allow_group"] = True
+        self.b = self.plugin.store.save(
+            {
+                **self.b,
+                "reminder_targets": [
+                    {
+                        "umo": "qq1:FriendMessage:12345",
+                        "group": False,
+                        "sender": "12345",
+                    },
+                    {"umo": "qq1:GroupMessage:67890", "group": True, "sender": "12345"},
+                ],
+            }
+        )
+        self.assertTrue(await self.plugin._send(self.b, self.upcoming(), preview=True))
+        self.assertEqual(
+            [call.args[0] for call in self.context.send_message.await_args_list],
+            ["qq1:FriendMessage:12345", "qq1:GroupMessage:67890"],
+        )
+
+    async def test_disabling_group_reminders_keeps_private_delivery(self):
+        self.plugin.config["allow_group"] = False
+        self.b = self.plugin.store.save(
+            {
+                **self.b,
+                "reminder_targets": [
+                    {
+                        "umo": "qq1:FriendMessage:12345",
+                        "group": False,
+                        "sender": "12345",
+                    },
+                    {"umo": "qq1:GroupMessage:67890", "group": True, "sender": "12345"},
+                ],
+            }
+        )
+        self.assertTrue(self.plugin._active(self.b))
+        self.assertTrue(await self.plugin._send(self.b, self.upcoming(), preview=True))
+        self.assertEqual(self.context.send_message.await_count, 1)
+        self.assertEqual(
+            self.context.send_message.call_args.args[0], "qq1:FriendMessage:12345"
+        )
+
+    async def test_shared_other_timetable_can_be_viewed_without_own_binding(self):
+        self.plugin.store.save({**self.b, "share_timetable": True})
+        event = types.SimpleNamespace(
+            unified_msg_origin="qq1:GroupMessage:555",
+            get_sender_id=lambda: "54321",
+            get_platform_name=lambda: "aiocqhttp",
+            get_messages=lambda: [self.main.At(qq="12345")],
+        )
+        result = await self.plugin._dispatch(event, "本周", "")
+        self.assertEqual(len(result), 1)
+        self.assertTrue(result[0].data.startswith(b"\x89PNG"))
+
+    async def test_new_import_does_not_select_its_session_as_reminder_target(self):
+        event = types.SimpleNamespace(
+            unified_msg_origin="qq1:FriendMessage:22222",
+            get_sender_id=lambda: "22222",
+            get_sender_name=lambda: "New User",
+            get_platform_name=lambda: "aiocqhttp",
+            get_group_id=lambda: "",
+        )
+        await self.plugin._save_schedule(event, self.b["schedule"])
+        saved = self.plugin.store.get(self.plugin._binding_id(event))
+        self.assertEqual(saved["reminder_targets"], [])
+        self.assertFalse(self.plugin._active(saved))
+
+    async def test_shared_view_is_available_to_non_admins(self):
+        self.plugin.store.save({**self.b, "share_timetable": True})
+        event = types.SimpleNamespace(
+            unified_msg_origin="qq1:GroupMessage:555",
+            get_sender_id=lambda: "54321",
+            get_platform_name=lambda: "aiocqhttp",
+            get_group_id=lambda: "555",
+            get_message_str=lambda: "/课表 本周 @12345",
+            get_messages=lambda: [self.main.At(qq="12345")],
+            is_admin=lambda: False,
+            stop_event=lambda: None,
+            plain_result=lambda text: ("text", text),
+            chain_result=lambda chain: ("image", chain),
+        )
+        self.plugin.http = object()
+        results = [result async for result in self.plugin.timetable(event)]
+        self.assertEqual(results[0][0], "image")
+
+    async def test_private_session_can_be_added_as_reminder_target(self):
+        event = types.SimpleNamespace(
+            unified_msg_origin="qq1:FriendMessage:other",
+            get_sender_id=lambda: "12345",
+            get_group_id=lambda: "",
+            get_messages=lambda: [],
+        )
+        result = await self.plugin._dispatch(event, "提醒", "添加")
+        self.assertIn("已添加", result)
+        saved = self.plugin.store.get(self.plugin._binding_id(event))
+        self.assertEqual(len(saved["reminder_targets"]), 2, repr(saved))
+        self.assertEqual(saved["reminder_targets"][1]["umo"], event.unified_msg_origin)
+
+    async def test_conflicting_legacy_schedules_require_selection_and_keep_other_copy(
+        self,
+    ):
+        first = self.plugin.store.get(self.b["id"])
+        self.plugin.store.save(
+            {
+                **first,
+                "id": "legacy-two",
+                "umo": "qq1:GroupMessage:888",
+                "schedule": {**first["schedule"], "name": "2026春"},
+            }
+        )
+        event = types.SimpleNamespace(
+            unified_msg_origin="qq1:FriendMessage:new",
+            get_sender_id=lambda: "12345",
+            get_group_id=lambda: "",
+            get_messages=lambda: [],
+        )
+        with self.assertRaisesRegex(self.main.TimetableError, "多份课表"):
+            self.plugin._get_binding(event)
+        response = await self.plugin._dispatch(event, "迁移", "2026秋")
+        self.assertIn("未选课表数据未删除", response)
+        archived = self.plugin.store.get("legacy-two")
+        self.assertFalse(archived["enabled"])
+        self.assertEqual(archived["schedule"]["name"], "2026春")
+
     async def test_platform_false_is_failure(self):
         self.context.send_message.return_value = False
         with self.assertRaises(RuntimeError):
@@ -512,6 +660,7 @@ class PluginContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.store.latest(self.b["id"])[0], "sent")
 
     async def test_group_at_is_scoped_to_owner(self):
+        self.plugin.config["allow_group"] = True
         self.b = self.plugin.store.save({**self.b, "group": True})
         await self.plugin._send(self.b, self.upcoming(), preview=True)
         chain = self.context.send_message.call_args.args[1].chain
@@ -563,6 +712,7 @@ class PluginContractTests(unittest.IsolatedAsyncioTestCase):
             get_sender_id=lambda: self.b["sender"],
             get_message_str=lambda: "/课表 图片",
             get_group_id=lambda: "",
+            get_messages=lambda: [],
             is_admin=lambda: True,
             stop_event=lambda: None,
             chain_result=lambda chain: ("image", chain),

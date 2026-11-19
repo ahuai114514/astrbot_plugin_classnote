@@ -30,7 +30,12 @@ from .core import (
     parse_timetable,
     teaching_week,
 )
-from .course_card import card_settings, course_label, render_course_card
+from .course_card import (
+    card_settings,
+    course_label,
+    render_course_card,
+    render_timetable_card,
+)
 from .future_tasks import FutureTasks
 from .ics import parse_calendar
 from .persona import generate_opener
@@ -44,6 +49,8 @@ HELP = """课笺 · ClassNote
 /课表 导入文本 <WakeUp备份原始文本或JSON>
 /课表 状态 / 今日 / 明日 / 本周 / 下次
 /课表 图片（当前或下一节课的单课卡片）
+/课表 提醒 添加 / 删除 / 列表（在当前会话管理提醒位置）
+/课表 共享 开启 / 关闭；/课表 今日 @某人 或 本周 @某人
 /课表 提前 20 或 /课表 提前 30,10
 /课表 提前 日历（恢复使用ICS自带的提前提醒）
 /课表 提前 默认（跟随插件设置）
@@ -53,7 +60,7 @@ HELP = """课笺 · ClassNote
   表示10月10日改上10月5日的课程；原日期不自动停课
 /课表 恢复 2026-10-10（移除当天覆盖）
 /课表 暂停 / 开启 / 测试 / 删除
-提醒投递到导入时的当前会话；群聊需先在插件设置开放。
+课表按用户共享；默认提醒发到导入课表的会话，可用“提醒 添加”管理多个会话。
 WakeUp导入是课表快照，App后续修改需重新分享导入。"""
 
 
@@ -160,16 +167,70 @@ class ClassNote(Star):
                 if updated != binding:
                     self.store.save(updated)
 
+    @staticmethod
+    def _platform(event):
+        return str(event.unified_msg_origin).split(":", 1)[0]
+
     def _binding_id(self, event):
-        return digest([event.unified_msg_origin, str(event.get_sender_id())])
+        return digest([self._platform(event), str(event.get_sender_id())])
+
+    def _legacy_binding_ids(self, event):
+        sender = str(event.get_sender_id())
+        platform = self._platform(event)
+        return [
+            b["id"]
+            for b in self.store.all()
+            if b.get("sender") == sender
+            and str(b.get("umo", "")).split(":", 1)[0] == platform
+        ]
 
     def _get_binding(self, event):
         b = self.store.get(self._binding_id(event))
         if not b:
+            legacy = [self.store.get(key) for key in self._legacy_binding_ids(event)]
+            legacy = [item for item in legacy if item]
+            signatures = {digest(item["schedule"]) for item in legacy}
+            if len(signatures) == 1 and legacy:
+                targets = {
+                    target["umo"]: target
+                    for item in legacy
+                    for target in self._targets(item)
+                    if target["umo"]
+                }
+                b = legacy[0]
+                b["id"] = self._binding_id(event)
+                b["umo"] = event.unified_msg_origin
+                b["group"] = bool(event.get_group_id())
+                b["reminder_targets"] = list(targets.values())
+                b = self.store.save(b)
+                for old_id in self._legacy_binding_ids(event):
+                    if old_id != b["id"]:
+                        self.store.rekey(old_id, b["id"])
+            elif len(signatures) > 1:
+                names = sorted(
+                    f"{item['schedule'].get('name', '未命名')}[{item['id']}]"
+                    for item in legacy
+                )
+                raise TimetableError(
+                    "检测到你在旧版本导入的多份课表："
+                    + "、".join(names)
+                    + "。请用 /课表 迁移 课表名或旧ID 选择要保留的一份。"
+                )
+        if not b:
             raise TimetableError(
-                "还没有导入当前会话的课表。发送 /课表 导入 加上分享文本即可。"
+                "还没有导入你的课表。发送 /课表 导入 加上分享文本即可。"
             )
         return b
+
+    def _requested_user(self, event, argument):
+        get_messages = getattr(event, "get_messages", None)
+        for component in get_messages() if get_messages else ():
+            if isinstance(component, At):
+                target = str(getattr(component, "qq", "") or "")
+                if target:
+                    return target
+        match = re.search(r"(?:@|用户)?([0-9]{4,20})", argument)
+        return match.group(1) if match else ""
 
     def _permission_error(self, event):
         if self.config.get("admins_only", True) and not event.is_admin():
@@ -251,16 +312,39 @@ class ClassNote(Star):
         return (
             bool(self.config.get("enabled", True))
             and binding["enabled"]
-            and (not binding["group"] or bool(self.config.get("allow_group", False)))
+            and any(
+                not target["group"] or bool(self.config.get("allow_group", False))
+                for target in self._targets(binding)
+            )
         )
+
+    @staticmethod
+    def _targets(binding):
+        targets = binding.get("reminder_targets")
+        if targets is None:
+            targets = [
+                {
+                    "umo": binding.get("umo", ""),
+                    "group": bool(binding.get("group")),
+                    "sender": binding.get("sender", ""),
+                }
+            ]
+        return [
+            item
+            if isinstance(item, dict)
+            else {
+                "umo": str(item),
+                "group": ":GroupMessage:" in str(item),
+                "sender": binding.get("sender", ""),
+            }
+            for item in targets
+            if item
+        ]
 
     @filter.command("课表")
     async def timetable(self, event: AstrMessageEvent):
         """导入课表、查询课程及设置提醒。"""
         event.stop_event()
-        if error := self._permission_error(event):
-            yield event.plain_result(error)
-            return
         if not self.store or not self.http:
             yield event.plain_result("课表插件尚未初始化完成，请稍后重试。")
             return
@@ -268,6 +352,13 @@ class ClassNote(Star):
         raw = event.get_message_str().split("课表", 1)[-1].strip()
         pieces = raw.split(maxsplit=1)
         action, argument = (pieces + [""])[:2] if pieces else ("帮助", "")
+        public_view = action in ("今日", "明日", "本周") and bool(
+            self._requested_user(event, argument)
+        )
+        if error := self._permission_error(event):
+            if not public_view:
+                yield event.plain_result(error)
+                return
         try:
             response = await self._dispatch(event, action, argument)
         except (TimetableError, ZoneInfoNotFoundError) as exc:
@@ -317,13 +408,117 @@ class ClassNote(Star):
                 else parse_timetable(argument)
             )
             return await self._save_schedule(event, schedule)
+        if action == "迁移":
+            candidates = [
+                self.store.get(key) for key in self._legacy_binding_ids(event)
+            ]
+            candidates = [item for item in candidates if item]
+            requested = argument.strip()
+            matches = [
+                item
+                for item in candidates
+                if item["schedule"].get("name") == requested or item["id"] == requested
+            ]
+            if len(matches) != 1:
+                raise TimetableError(
+                    "请使用唯一课表名或旧ID选择；可选："
+                    + "、".join(
+                        sorted(
+                            f"{item['schedule'].get('name', '未命名')}[{item['id']}]"
+                            for item in candidates
+                        )
+                    )
+                )
+            binding = matches[0]
+            chosen_old_id = binding["id"]
+            binding.update(
+                id=self._binding_id(event),
+                umo=event.unified_msg_origin,
+                reminder_targets=[
+                    {
+                        "umo": item.get("umo", ""),
+                        "group": bool(item.get("group")),
+                        "sender": item.get("sender", ""),
+                    }
+                    for item in candidates
+                    if item.get("umo")
+                ],
+            )
+            self.store.save(binding)
+            if chosen_old_id != binding["id"]:
+                self.store.rekey(chosen_old_id, binding["id"])
+            for item in candidates:
+                if item["id"] not in (binding["id"], chosen_old_id):
+                    item["enabled"] = False
+                    item["reminder_targets"] = []
+                    self.store.save(item)
+            await self._sync_future()
+            return f"已迁移《{requested}》。提醒位置已保留，未选课表数据未删除。"
         if action == "删除":
             async with self.send_lock:
-                self.store.delete(self._binding_id(event))
+                binding = self._get_binding(event)
+                self.store.delete(binding["id"])
             await self._sync_future()
             return "已删除你在当前会话的课表及提醒记录。"
-        binding = self._get_binding(event)
+        target_user = self._requested_user(event, argument)
+        if action in ("今日", "明日", "本周") and target_user:
+            records = [
+                item
+                for item in self.store.all()
+                if item.get("sender") == target_user
+                and item.get("platform") == event.get_platform_name()
+            ]
+            if len({digest(item["schedule"]) for item in records}) > 1:
+                return "该用户尚未选择旧课表迁移，暂时无法确定要查看哪一份。"
+            binding = records[0] if records else None
+            if not binding:
+                return "没有找到该用户的课表。"
+            if not binding.get("share_timetable", False):
+                return "对方尚未开启课表共享。"
+        else:
+            binding = self._get_binding(event)
         now = datetime.now(ZoneInfo(binding["timezone"]))
+        if action == "提醒":
+            subaction = (
+                argument.strip().split(maxsplit=1)[0] if argument.strip() else "列表"
+            )
+            target = {
+                "umo": event.unified_msg_origin,
+                "group": bool(event.get_group_id()),
+                "sender": str(event.get_sender_id()),
+            }
+            if target["group"] and not self.config.get("allow_group", False):
+                raise TimetableError("请先在插件设置中开放群聊提醒。")
+            async with self.send_lock:
+                binding = self._get_binding(event)
+                targets = self._targets(binding)
+                if subaction == "添加":
+                    if not any(item["umo"] == target["umo"] for item in targets):
+                        targets.append(target)
+                elif subaction == "删除":
+                    targets = [item for item in targets if item["umo"] != target["umo"]]
+                elif subaction == "列表":
+                    return "提醒会话：\n" + (
+                        "\n".join(x["umo"] for x in targets) or "未设置"
+                    )
+                else:
+                    raise TimetableError("格式：/课表 提醒 添加、删除或列表。")
+                if not targets:
+                    raise TimetableError("至少保留一个提醒会话。")
+                binding["reminder_targets"] = targets
+                self.store.save(binding)
+            await self._sync_future()
+            return f"已{'添加' if subaction == '添加' else '移除'}当前会话的提醒位置。"
+        if action == "共享":
+            async with self.send_lock:
+                binding = self._get_binding(event)
+                binding["share_timetable"] = argument.strip() == "开启"
+                self.store.save(binding)
+            return (
+                "已开启他人查看课表。"
+                if binding["share_timetable"]
+                else "已关闭他人查看课表。"
+            )
         if action in ("图片", "卡片"):
             item = await asyncio.to_thread(current_or_next_course, binding, now)
             if not item:
@@ -356,6 +551,7 @@ class ClassNote(Star):
                 + date_info
                 + f"提醒：{'开启' if self._active(binding) else '暂停或配置已关闭'}；"
                 f"默认提前{binding['lead_minutes']}分钟；时区{binding['timezone']}\n"
+                f"提醒位置：{'、'.join(target['umo'] for target in self._targets(binding)) or '未设置'}\n"
                 f"提醒来源：{'日历自带，缺失时使用默认值' if calendar and binding.get('respect_ics_alarms', True) and not binding.get('custom_lead', False) else '个人提前量' if binding.get('custom_lead', False) else '全局默认设置'}\n"
                 f"最近投递：{latest}\n日期覆盖：{json.dumps(binding['overrides'], ensure_ascii=False)}"
                 + f"\n调度：{'AstrBot 未来任务' if self.future_tasks.effective_mode == 'future_tasks' else '插件轮询'}"
@@ -373,9 +569,31 @@ class ClassNote(Star):
                     binding["schedule"], on, binding["timezone"], binding["overrides"]
                 ):
                     rows.append(
-                        f"{on:%m-%d} {c['start']}–{c['end']} {c['name']} · {c['room'] or '地点未填'}"
+                        {
+                            "date": f"{on:%m-%d} 周{'一二三四五六日'[on.weekday()]}",
+                            "name": c["name"],
+                            "detail": f"{c['start']}–{c['end']} · {c['room'] or '地点未填'}",
+                        }
                     )
-            return "\n".join(rows[:80]) if rows else "所查日期没有安排课程。"
+            if not rows:
+                return "所查日期没有安排课程。"
+            title = (
+                "本周" if action == "本周" else "明日" if action == "明日" else "今日"
+            )
+            if target_user:
+                title += f" · {binding.get('nickname') or target_user}"
+            try:
+                data = await asyncio.to_thread(
+                    render_timetable_card, dict(self.config), rows[:80], title
+                )
+                return [Image.fromBytes(data)]
+            except Exception as exc:
+                logger.warning(
+                    f"[classnote] timetable card fallback: {type(exc).__name__}"
+                )
+                return "\n".join(
+                    f"{row['date']} {row['detail']} {row['name']}" for row in rows[:80]
+                )
         if action == "下次":
             upcoming = next_reminders(binding, now)
             if not upcoming:
@@ -388,6 +606,8 @@ class ClassNote(Star):
                 for c in upcoming
             )
         if action == "测试":
+            if not self._targets(binding):
+                return "尚未设置提醒会话，请先在要接收提醒的位置发送 /课表 提醒 添加。"
             upcoming = next_reminders(binding, now, 1)
             if not upcoming:
                 return "没有可预览的未来课程，请先核对课表。"
@@ -445,12 +665,18 @@ class ClassNote(Star):
 
     async def _save_schedule(self, event, schedule):
         await self._apply_binding_defaults()
+        try:
+            self._get_binding(event)
+        except TimetableError as exc:
+            if "检测到你在旧版本导入的多份课表" in str(exc):
+                raise
         async with self.send_lock:
             previous = self.store.get(self._binding_id(event)) or {}
             binding = self.store.save(
                 {
                     "id": self._binding_id(event),
                     "umo": event.unified_msg_origin,
+                    "reminder_targets": previous.get("reminder_targets", []),
                     "sender": str(event.get_sender_id()),
                     "nickname": clean(event.get_sender_name(), 40),
                     "platform": event.get_platform_name(),
@@ -498,7 +724,7 @@ class ClassNote(Star):
             f"课笺已收好《{schedule['name']}》，共{len(schedule['courses'])}{unit}。\n"
             f"{date_info}\n时区：{binding['timezone']}；当前{'开启' if binding['enabled'] else '暂停'}。\n"
             f"{alarm}\n保留{len(binding['overrides'])}条日期覆盖。\n"
-            "发送 /课表 下次 核对，或 /课表 测试 检查主动投递与人格。" + notice
+            "在要接收提醒的会话发送 /课表 提醒 添加；再用 /课表 下次 核对。" + notice
         )
 
     @staticmethod
@@ -583,17 +809,24 @@ class ClassNote(Star):
             content = ("【测试提醒】\n" if preview else "") + opener
             if mode in ("text", "both") or card is None:
                 content += "\n" + self._course_text(item)
-            chain = MessageChain()
-            if binding["group"]:
-                chain.chain.append(At(qq=binding["sender"]))
-            chain.chain.append(Plain(content))
-            if card is not None:
-                chain.chain.append(card)
-            # send_message returns False if it cannot find the destination platform.
-            async with asyncio.timeout(20):
-                delivered = await self.context.send_message(binding["umo"], chain)
-            if delivered is False:
-                raise RuntimeError("destination_platform_unavailable")
+            targets = [
+                target
+                for target in self._targets(live)
+                if not target["group"] or bool(self.config.get("allow_group", False))
+            ]
+            if not targets:
+                return False
+            for target in targets:
+                chain = MessageChain()
+                if target["group"]:
+                    chain.chain.append(At(qq=target.get("sender") or live["sender"]))
+                chain.chain.append(Plain(content))
+                if card is not None:
+                    chain.chain.append(card)
+                async with asyncio.timeout(20):
+                    delivered = await self.context.send_message(target["umo"], chain)
+                if delivered is False:
+                    raise RuntimeError("destination_platform_unavailable")
         return True
 
     async def _deliver(self, binding, item):

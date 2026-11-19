@@ -103,3 +103,30 @@ def render_course_card(config, item, label="接下来") -> bytes:
 
 def course_label(item, now: datetime):
     return "正在上课" if item["begin"] <= now < item["finish"] else "接下来"
+
+
+def render_timetable_card(config, rows, title="今日课表") -> bytes:
+    """Render a compact day/week timetable using the same visual language as reminders."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    _, card_title = card_settings(config)
+    width = 1200
+    row_height = 92
+    height = 150 + row_height * max(1, len(rows))
+    image = Image.new("RGB", (width, height), "#171717")
+    draw = ImageDraw.Draw(image)
+
+    def face(size):
+        return ImageFont.truetype(str(FONT), size)
+
+    draw.text((54, 35), f"{card_title}  |  {title}", font=face(38), fill="#ffffff")
+    draw.line((54, 105, width - 54, 105), fill="#ff2459", width=4)
+    for index, row in enumerate(rows):
+        y = 125 + index * row_height
+        draw.rounded_rectangle((54, y, width - 54, y + 72), 18, fill="#242424")
+        draw.text((78, y + 17), row.get("date", ""), font=face(26), fill="#ff6b8d")
+        draw.text((240, y + 15), row.get("name", ""), font=face(30), fill="#ffffff")
+        draw.text((240, y + 49), row.get("detail", ""), font=face(22), fill="#cccccc")
+    output = BytesIO()
+    image.save(output, format="PNG", optimize=True)
+    return output.getvalue()

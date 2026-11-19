@@ -11,3 +11,5 @@ venv/
 data/
 dist/
 node_modules/
+source.b64
+source.tar.gz
