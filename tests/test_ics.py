@@ -118,6 +118,20 @@ class CalendarImportTests(unittest.TestCase):
         )
         self.assertEqual(s["courses"][0]["start"], "08:00")
 
+    def test_utc_recurrence_until_with_a_local_exception(self):
+        s = parse_calendar(calendar(event(
+            start="DTSTART:20261019T000000Z",
+            end="DTEND:20261019T014000Z",
+            extra=(
+                "RRULE:FREQ=DAILY;UNTIL=20261022T000000Z\r\n"
+                "EXDATE;TZID=Asia/Shanghai:20261020T080000\r\n"
+            ),
+        )))
+        self.assertEqual(
+            [(item["date"], item["start"]) for item in s["courses"]],
+            [("2026-10-19", "08:00"), ("2026-10-21", "08:00"), ("2026-10-22", "08:00")],
+        )
+
     def test_duration_instead_of_dtend(self):
         s = parse_calendar(calendar(event(end="DURATION:PT1H40M")))
         self.assertEqual(s["courses"][0]["end"], "09:40")

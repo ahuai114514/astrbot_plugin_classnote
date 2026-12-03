@@ -3,17 +3,56 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+import json
 from math import ceil
+import os
+from pathlib import Path
+import subprocess
+import sys
 from zoneinfo import ZoneInfo
 
 import recurring_ical_events
 from icalendar import Calendar
 
-from .core import TimetableError, clean, digest
+from .core import TimetableError, clean, digest, schedule_timezone
 
 MAX_BYTES = 2 * 1024 * 1024
 MAX_EVENTS = 10000
 MAX_SPAN_DAYS = 550
+
+
+def _parse_with_packaged_zones(content, timezone, filename):
+    package = Path(__file__).resolve().parent
+    env = {**os.environ, "PYTHONTZPATH": "", "TZ": "UTC0"}
+    script = """
+import importlib
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+ics = importlib.import_module(sys.argv[2] + ".ics")
+try:
+    result = ics.parse_calendar(sys.stdin.buffer.read(), sys.argv[3], sys.argv[4])
+except ValueError as exc:
+    print(json.dumps({"error": str(exc)}))
+else:
+    print(json.dumps({"schedule": result}))
+"""
+    worker = subprocess.run(
+        [
+            sys.executable, "-B", "-c", script, str(package.parent),
+            package.name, timezone, filename,
+        ],
+        env=env,
+        input=content,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    result = json.loads(worker.stdout)
+    if "error" in result:
+        raise TimetableError(result["error"])
+    return result["schedule"]
 
 
 def _datetime(prop, floating_zone, label):
@@ -24,7 +63,7 @@ def _datetime(prop, floating_zone, label):
     if value.tzinfo is None:
         if tzid:
             try:
-                return value.replace(tzinfo=ZoneInfo(str(tzid)))
+                return value.replace(tzinfo=schedule_timezone(str(tzid)))
             except (ValueError, KeyError) as exc:
                 raise TimetableError(f"无法识别日历时区：{clean(tzid)}。") from exc
         return value.replace(tzinfo=floating_zone)
@@ -120,11 +159,17 @@ def parse_calendar(
         raise TimetableError(
             "不是有效的 .ics 日历文件，请在 WakeUp 选择“导出为日历文件”。"
         )
-    output_zone = ZoneInfo(timezone)
+    output_zone = schedule_timezone(timezone)
     try:
+        # A bind mount can shadow the system UTC TZif. The recurrence libraries
+        # also resolve zones internally, so use packaged IANA data for the import.
+        if datetime(2000, 1, 1, tzinfo=ZoneInfo("UTC")).utcoffset() != timedelta(0):
+            if os.environ.get("PYTHONTZPATH") == "":
+                raise RuntimeError("Invalid packaged UTC timezone")
+            return _parse_with_packaged_zones(content, timezone, filename)
         cal = Calendar.from_ical(content)
         floating_tz_name = str(cal.get("X-WR-TIMEZONE", timezone))
-        floating_zone = ZoneInfo(floating_tz_name)
+        floating_zone = schedule_timezone(floating_tz_name)
         source_events = cal.walk("VEVENT")
         if not source_events or len(source_events) > 2000:
             raise TimetableError("日历没有课程，或原始事件超过2000条。")

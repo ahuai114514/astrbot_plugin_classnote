@@ -5,13 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from urllib.parse import parse_qs, unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 
 class TimetableError(ValueError):
     pass
+
+
+def schedule_timezone(name):
+    return UTC if name in {"UTC", "Etc/UTC"} else ZoneInfo(name)
 
 
 def digest(value) -> str:
@@ -230,7 +234,7 @@ def occurrences(schedule, on: date, tz: str, overrides=None) -> list[dict]:
         return []
     source_date = iso_date(source)
     week = teaching_week(schedule, source_date)
-    zone = ZoneInfo(tz)
+    zone = schedule_timezone(tz)
     result = []
     if schedule.get("kind") == "calendar":
         for index in schedule["dates"].get(source_date.isoformat(), []):
@@ -272,7 +276,7 @@ def reminder_leads(binding, occurrence):
 
 def reminder_key(binding, occurrence, minutes):
     """Keep delivery identity stable when only the display timezone changes."""
-    zone = ZoneInfo(binding.get("key_timezone", binding["timezone"]))
+    zone = schedule_timezone(binding.get("key_timezone", binding["timezone"]))
     return delivery_key(
         binding["id"],
         {**occurrence, "begin": occurrence["begin"].astimezone(zone)},
@@ -281,7 +285,7 @@ def reminder_key(binding, occurrence, minutes):
 
 
 def due_reminders(binding: dict, now: datetime, grace_seconds=300) -> list[dict]:
-    local = now.astimezone(ZoneInfo(binding["timezone"]))
+    local = now.astimezone(schedule_timezone(binding["timezone"]))
     result = []
     # lead is bounded to 24h: yesterday/today/tomorrow cover midnight crossings.
     for delta in (-1, 0, 1):
@@ -308,7 +312,7 @@ def due_reminders(binding: dict, now: datetime, grace_seconds=300) -> list[dict]
 
 def current_or_next_course(binding: dict, now: datetime):
     """Course lookup is independent of whether its advance reminders have passed."""
-    local = now.astimezone(ZoneInfo(binding["timezone"]))
+    local = now.astimezone(schedule_timezone(binding["timezone"]))
     # ICS courses can cross midnight, with duration bounded to 24 hours.
     for delta in range(
         -1, 552 if binding["schedule"].get("kind") == "calendar" else 422
@@ -323,7 +327,7 @@ def current_or_next_course(binding: dict, now: datetime):
 
 
 def next_reminders(binding: dict, now: datetime, limit=5) -> list[dict]:
-    local = now.astimezone(ZoneInfo(binding["timezone"]))
+    local = now.astimezone(schedule_timezone(binding["timezone"]))
     # Full 60-week range also supports a far-future semester start.
     first = max(local.date(), iso_date(binding["schedule"]["monday"]))
     result = []

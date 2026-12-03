@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfoNotFoundError
 
 from astrbot.api import logger
 from astrbot.api.web import error_response, json_response, request, stream_response
 
 from .core import (
+    schedule_timezone,
     TimetableError,
     bounded_int,
     clean,
@@ -151,7 +152,7 @@ class Dashboard:
         ]
         detail = None
         if selected:
-            local = now.astimezone(ZoneInfo(selected["timezone"]))
+            local = now.astimezone(schedule_timezone(selected["timezone"]))
             start = request.query.get("start")
             first = (
                 iso_date(start)
@@ -213,7 +214,7 @@ class Dashboard:
             )
         return json_response(
             {
-                "version": "0.5.1",
+                "version": "0.5.3",
                 "now": now.isoformat(),
                 "bindings": summary,
                 "selected": detail,
@@ -389,7 +390,7 @@ class Dashboard:
             elif key == "timezone":
                 if not isinstance(value, str):
                     raise TimetableError("时区必须是文本。")
-                ZoneInfo(value)
+                schedule_timezone(value)
             elif key == "default_lead_minutes":
                 value = self.plugin._lead(value)
             elif key == "task_requirement_template":

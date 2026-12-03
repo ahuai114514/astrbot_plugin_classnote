@@ -1,18 +1,26 @@
 """Resolve the target session's live persona, then request a short reminder opener."""
 
 import asyncio
+import inspect
 import json
 import re
 
 
 async def current_persona(context, binding):
     umo = binding["umo"]
+    persona_manager = context.persona_manager
+    resolver = getattr(persona_manager, "resolve_selected_persona", None)
+    if resolver and "conversation_persona_id" not in inspect.signature(resolver).parameters:
+        # AstrBot 4.30 resolves the persona directly from the effective session config.
+        selected_id, persona, _ = await resolver(
+            umo=umo, platform_name=binding["platform"]
+        )
+        return selected_id, persona or {}
+
     manager = context.conversation_manager
     cid = await manager.get_curr_conversation_id(umo)
     conversation = await manager.get_conversation(umo, cid) if cid else None
     pid = conversation.persona_id if conversation else None
-    persona_manager = context.persona_manager
-    resolver = getattr(persona_manager, "resolve_selected_persona", None)
     if resolver:
         # Same resolver as AstrBot's main agent: includes session rule overrides.
         selected_id, persona, _, _ = await resolver(

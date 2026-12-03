@@ -7,7 +7,7 @@ import contextlib
 import json
 import re
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfoNotFoundError
 
 import aiohttp
 from astrbot.api import AstrBotConfig, logger
@@ -18,6 +18,7 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from .attachments import attachment_bytes
 from .core import (
+    schedule_timezone,
     TimetableError,
     bounded_int,
     clean,
@@ -68,7 +69,7 @@ WakeUp导入是课表快照，App后续修改需重新分享导入。"""
     "astrbot_plugin_classnote",
     "CREAM",
     "课笺：WakeUp日历与分享课表提醒，沿用当前会话人格",
-    "0.5.1",
+    "0.5.3",
 )
 class ClassNote(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
@@ -106,7 +107,7 @@ class ClassNote(Star):
 
     async def initialize(self):
         zone = str(self.config.get("timezone", "Asia/Shanghai"))
-        ZoneInfo(zone)  # Invalid configuration must fail visibly at load time.
+        schedule_timezone(zone)  # Invalid configuration must fail visibly at load time.
         self._lead(self.config.get("default_lead_minutes", [20]))
         card_settings(self.config)
         validate_requirement(
@@ -155,7 +156,7 @@ class ClassNote(Star):
     async def _apply_binding_defaults(self):
         """Refresh inherited settings, preserving explicit personal advance times."""
         zone = str(self.config.get("timezone", "Asia/Shanghai"))
-        ZoneInfo(zone)
+        schedule_timezone(zone)
         leads = self._lead(self.config.get("default_lead_minutes", [20]))
         async with self.send_lock:
             for binding in self.store.all():
@@ -477,7 +478,7 @@ class ClassNote(Star):
                 return "对方尚未开启课表共享。"
         else:
             binding = self._get_binding(event)
-        now = datetime.now(ZoneInfo(binding["timezone"]))
+        now = datetime.now(schedule_timezone(binding["timezone"]))
         if action == "提醒":
             subaction = (
                 argument.strip().split(maxsplit=1)[0] if argument.strip() else "列表"

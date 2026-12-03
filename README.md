@@ -1,7 +1,7 @@
 <p align="center"><img src="docs/assets/hero.svg" alt="课笺 ClassNote · 让每一次上课，都有一句温柔的提醒" width="100%" /></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.5.1-a58bc7?style=flat-square" alt="version 0.5.1" />
+  <img src="https://img.shields.io/badge/version-0.5.3-a58bc7?style=flat-square" alt="version 0.5.3" />
   <img src="https://img.shields.io/badge/AstrBot-%E2%89%A54.20-75629a?style=flat-square" alt="AstrBot >=4.20" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-5a718b?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/iCalendar-ICS-b38d9f?style=flat-square" alt="iCalendar ICS" />

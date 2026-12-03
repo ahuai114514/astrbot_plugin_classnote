@@ -310,12 +310,28 @@ class PersonalityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_session_override_resolver_has_priority(self):
         c = self.make_context()
-        c.persona_manager.resolve_selected_persona = AsyncMock(
-            return_value=("active", {"prompt": "ACTIVE"}, None, False)
-        )
+
+        async def resolve(*, umo, conversation_persona_id, platform_name, provider_settings):
+            self.assertEqual(conversation_persona_id, "Monika")
+            return "active", {"prompt": "ACTIVE"}, None, False
+
+        c.persona_manager.resolve_selected_persona = resolve
         await generate_opener(c, binding(), "fallback")
         self.assertIn("ACTIVE", c.llm_generate.call_args.kwargs["system_prompt"])
         c.persona_manager.get_persona.assert_not_awaited()
+
+    async def test_430_resolver_uses_session_configuration(self):
+        c = self.make_context()
+        target = binding()
+
+        async def resolve(*, umo, platform_name):
+            self.assertEqual((umo, platform_name), (target["umo"], target["platform"]))
+            return "active", {"prompt": "ACTIVE"}, False
+
+        c.persona_manager.resolve_selected_persona = resolve
+        await generate_opener(c, target, "fallback")
+        self.assertIn("ACTIVE", c.llm_generate.call_args.kwargs["system_prompt"])
+        c.conversation_manager.get_curr_conversation_id.assert_not_awaited()
 
     async def test_persona_disabled_respects_none_marker(self):
         c = self.make_context()
